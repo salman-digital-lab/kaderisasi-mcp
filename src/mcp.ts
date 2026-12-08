@@ -8,6 +8,7 @@ import {
   type Db,
 } from "./db.ts";
 import { GLOSSARY } from "./glossary.ts";
+import type { Tier } from "./oauth.ts";
 
 const INSTRUCTIONS = `Read-only access to the Salman ITB (BMKA) Kaderisasi database (PostgreSQL).
 Kaderisasi is the member cadre-development platform. Data and UI terms are Indonesian.
@@ -34,6 +35,15 @@ report times in Asia/Jakarta (WIB) for users.
 
 ${GLOSSARY}`;
 
+// Prepended for accounts on the limited tier.
+const LIMITED_NOTE = `This account has LIMITED access, set by its admin dashboard role. Some tables
+and columns listed below are not readable (counseling, admin accounts, the member audit log,
+secrets). list_tables and describe_table show only what this account can read. When a query
+fails with "permission denied", tell the user their admin role does not include that data and
+that a Super Admin can; do not try to reach it another way.
+
+`;
+
 function json(value: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(value) }] };
 }
@@ -49,10 +59,13 @@ const readOnlyHints = {
   openWorldHint: false,
 };
 
-export function createMcpServer(db: Db): McpServer {
+export function createMcpServer(db: Db, tier: Tier): McpServer {
   const server = new McpServer(
     { name: "kaderisasi", version: "0.1.0" },
-    { instructions: INSTRUCTIONS },
+    {
+      instructions:
+        tier === "limited" ? LIMITED_NOTE + INSTRUCTIONS : INSTRUCTIONS,
+    },
   );
 
   server.registerTool(
@@ -120,6 +133,11 @@ Runs in a read-only transaction with a ${Math.round(db.timeoutMs / 1000)}s timeo
       } catch (error) {
         if (error instanceof QueryError) return failure(error.message);
         const pgError = error as { message?: string; code?: string };
+        if (pgError.code === "42501") {
+          return failure(
+            `Not readable with this account's admin role: ${pgError.message}`,
+          );
+        }
         if (pgError.code) {
           return failure(
             `PostgreSQL error ${pgError.code}: ${pgError.message}`,

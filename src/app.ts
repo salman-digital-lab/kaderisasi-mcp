@@ -1,66 +1,77 @@
-import { createHash, timingSafeEqual } from "node:crypto";
 import express from "express";
-import type { Express, Request, Response } from "express";
+import type { Express } from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import {
+  getOAuthProtectedResourceMetadataUrl,
+  mcpAuthRouter,
+} from "@modelcontextprotocol/sdk/server/auth/router.js";
+import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import type { Config } from "./config.ts";
-import type { Db } from "./db.ts";
+import type { Dbs } from "./db.ts";
 import { createMcpServer } from "./mcp.ts";
+import {
+  AdminDirectory,
+  KaderisasiOAuthProvider,
+  SCOPE,
+  signInRouter,
+  type GoogleVerifier,
+  type Tier,
+} from "./oauth.ts";
+import { Signer } from "./tokens.ts";
 
-function digest(value: string): Buffer {
-  return createHash("sha256").update(value).digest();
-}
-
-// Constant-time comparison of the given key with the configured one.
-export function keyMatches(given: string | undefined, expected: string) {
-  return (
-    given !== undefined && timingSafeEqual(digest(given), digest(expected))
-  );
-}
-
-function bearer(req: Request): string | undefined {
-  const match = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "");
-  return match?.[1];
-}
-
-export function createApp(config: Config, db: Db): Express {
+export function createApp(
+  config: Config,
+  dbs: Dbs,
+  verifyGoogle: GoogleVerifier,
+): Express {
   const app = express();
   app.disable("x-powered-by");
+  // Coolify's proxy terminates TLS; rate limits key on the client address.
+  app.set("trust proxy", 1);
+
+  const provider = new KaderisasiOAuthProvider(
+    config,
+    new Signer(config.MCP_SIGNING_KEY),
+    new AdminDirectory(dbs.full, dbs.limited !== null),
+  );
+  const issuer = new URL(config.PUBLIC_URL);
+  const mcpUrl = new URL("/mcp", issuer);
 
   app.get("/health", (_req, res) => {
     res.json({ status: "ok" });
   });
 
-  // Claude's connector dialog only takes a URL, so the key travels in the
-  // path: /mcp/<key>. Clients that can send headers may use /mcp with
-  // "Authorization: Bearer <key>" instead.
-  const authorized = (req: Request) =>
-    keyMatches(
-      typeof req.params.key === "string" ? req.params.key : bearer(req),
-      config.MCP_API_KEY,
-    );
+  app.use(
+    mcpAuthRouter({
+      provider,
+      issuerUrl: issuer,
+      resourceServerUrl: mcpUrl,
+      scopesSupported: [SCOPE],
+      resourceName: "Kaderisasi (read-only)",
+    }),
+  );
+  app.use(signInRouter(provider, verifyGoogle));
 
-  const handle = async (req: Request, res: Response) => {
-    if (!authorized(req)) {
-      res.status(401).json({
+  const auth = requireBearerAuth({
+    verifier: provider,
+    requiredScopes: [SCOPE],
+    resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpUrl),
+  });
+
+  // Stateless: a fresh server and transport per request.
+  app.post("/mcp", auth, express.json({ limit: "1mb" }), async (req, res) => {
+    // Anything that is not exactly "full" reads with the limited user.
+    const tier: Tier = req.auth?.extra?.tier === "full" ? "full" : "limited";
+    const db = tier === "full" ? dbs.full : dbs.limited;
+    if (!db) {
+      res.status(403).json({
         jsonrpc: "2.0",
-        error: { code: -32001, message: "Unauthorized" },
+        error: { code: -32001, message: "Forbidden" },
         id: null,
       });
       return;
     }
-    if (req.method !== "POST") {
-      res
-        .status(405)
-        .set("Allow", "POST")
-        .json({
-          jsonrpc: "2.0",
-          error: { code: -32000, message: "Method not allowed" },
-          id: null,
-        });
-      return;
-    }
-    // Stateless: a fresh server and transport per request.
-    const server = createMcpServer(db);
+    const server = createMcpServer(db, tier);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
@@ -82,11 +93,17 @@ export function createApp(config: Config, db: Db): Express {
         });
       }
     }
-  };
-
-  const json = express.json({ limit: "1mb" });
-  app.all("/mcp", json, handle);
-  app.all("/mcp/:key", json, handle);
+  });
+  app.all("/mcp", auth, (_req, res) => {
+    res
+      .status(405)
+      .set("Allow", "POST")
+      .json({
+        jsonrpc: "2.0",
+        error: { code: -32000, message: "Method not allowed" },
+        id: null,
+      });
+  });
 
   return app;
 }

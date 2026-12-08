@@ -8,12 +8,17 @@ export type Db = {
   maxRows: number;
 };
 
-export function createDb(config: Config): Db {
+// One pool per tier. The database enforces what each tier may read: the
+// limited user has its own grants (sql/grant-limited.sql), so no SQL sent
+// through it can reach more than those.
+export type Dbs = { full: Db; limited: Db | null };
+
+function createDb(config: Config, user: string, password: string): Db {
   const pool = new pg.Pool({
     host: config.DB_HOST,
     port: config.DB_PORT,
-    user: config.DB_USER,
-    password: config.DB_PASSWORD,
+    user,
+    password,
     database: config.DB_DATABASE,
     ssl: config.DB_SSL ? { rejectUnauthorized: false } : undefined,
     max: 5,
@@ -26,6 +31,21 @@ export function createDb(config: Config): Db {
     timeoutMs: config.QUERY_TIMEOUT_MS,
     maxRows: config.QUERY_MAX_ROWS,
   };
+}
+
+export function createDbs(config: Config): Dbs {
+  return {
+    full: createDb(config, config.DB_USER, config.DB_PASSWORD),
+    limited:
+      config.DB_LIMITED_USER !== undefined &&
+      config.DB_LIMITED_PASSWORD !== undefined
+        ? createDb(config, config.DB_LIMITED_USER, config.DB_LIMITED_PASSWORD)
+        : null,
+  };
+}
+
+export async function closeDbs(dbs: Dbs): Promise<void> {
+  await Promise.all([dbs.full.pool.end(), dbs.limited?.pool.end()]);
 }
 
 // Every statement runs in a READ ONLY transaction that is always rolled back.
